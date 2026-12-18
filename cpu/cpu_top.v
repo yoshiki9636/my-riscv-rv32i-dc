@@ -14,7 +14,10 @@
 module cpu_top
     #(parameter IWIDTH = 12,
       parameter DWIDTH = 12,
-      parameter SWIDTH = 13)
+      parameter SWIDTH = 13,
+      parameter DWAYS = 1,   // D$ ways : 1 / 2 / 4 / 8 (2026-11-22)
+      parameter SMODE = 0,   // 1 : S-mode / U-mode, trap delegation (2026-11-22)
+      parameter IWAYS = 1)   // I$ ways : 1 / 2 / 4 / 8 (2026-11-22)
 	(
 
 	input clk,
@@ -115,6 +118,8 @@ module cpu_top
 	output csr_mtie,
 	input frc_cntr_val_leq,
 	input frc_cntr_val_leq_1shot,
+	input [63:0] frc_time,          // io_frc counter : time CSR (2026-11-22)
+	output csr_seie,                // mie.SEIE : to interrupter (SEIP, 2026-11-22)
 	output csr_meie,
 	output csr_rmie,
 	input g_interrupt_1shot,
@@ -191,6 +196,9 @@ wire cmd_st_ex;
 //wire cmd_st_ma;
 wire cmd_uret_ex;
 wire cmd_wfi_ex;
+wire cmd_csr_satp_ex;
+wire iwalk_pend;
+wire i_walk_busy;
 wire illegal_ops_ex;
 wire g_exception;
 wire hit_rs1_idex_ex;
@@ -263,6 +271,67 @@ wire btb_flush;
 wire btb_spec_fetch;
 //wire csr_meie;
 wire csr_msie; // declared 2026-11-05 (was implicit; default_nettype none error in yosys)
+
+// MMU (Sv32 DTLB + PTW, 2026-11-22)
+//   Data accesses are translated when satp.MODE = 1, mstatus.MPRV = 1 and
+//   mstatus.MPP != M (the CPU runs only in M-mode now : instruction fetch is
+//   not translated).  The DTLB / PTW are in lsu_stage, see the comment there.
+wire pf_exc;
+wire pf_store;
+wire pf_trap;
+wire csr_satp_mode;
+wire [19:0] csr_satp_ppn;
+wire csr_mprv;
+wire csr_sum;
+wire csr_mxr;
+wire [1:0] csr_mpp;
+wire tlb_flush;
+wire cmd_amold_ma;
+wire ptw_rd_sel;
+wire [31:0] ptw_pa;
+wire [31:0] pa_ma;
+wire mmu_ok_ma;
+wire io_ok_ma;
+wire [31:0] dc_rdata_raw;
+// D$ ways (2026-11-22)
+wire [7:0] dc_way_hit_ma;
+wire [7:0] dc_way_rd;
+wire [7:0] dc_fill_way;
+wire [2:0] dc_rdall_way;
+// MMU_EN : the VIPT D$ needs 1 way <= 4KB (DWIDTH <= 10).  With a bigger
+// way (e.g. DWIDTH = 12 direct mapped) the MMU is disabled : satp.MODE reads 0
+// (Bare) and nothing is translated.
+localparam MMU_EN = ((DWIDTH <= 10) && (IWIDTH <= 10)) ? 1 : 0;   // I$ is VIPT too (ITLB, 2026-11-22)
+// S/U-mode (2026-11-22) : effective privilege of the data access
+//   M-mode with MPRV = 1 : MPP, otherwise the current privilege level.
+//   Translation : satp.MODE = 1 and the effective privilege is S or U.
+//   (instruction fetch is not translated yet : ITLB is the next step)
+wire sret_condition_ex;
+wire sret_jump;
+wire [1:0] csr_priv;
+wire [1:0] mmu_eff_priv = (csr_mprv & (csr_priv == `M_MODE)) ? csr_mpp : csr_priv;
+wire mmu_trans_on = csr_satp_mode & (mmu_eff_priv != `M_MODE);
+wire mmu_priv_u = (mmu_eff_priv == `U_MODE);
+
+// ITLB (2026-11-22) : instruction fetch translation (MPRV does not apply)
+wire itrans_on = csr_satp_mode & (csr_priv != `M_MODE);
+wire i_priv_u = (csr_priv == `U_MODE);
+wire [7:0] ic_way_rd;
+wire [7:0] ic_fill_way;
+wire ipf_id;
+wire ipf_ex;
+wire i_walk_req;
+wire [31:12] i_walk_va;
+wire i_walk_done;
+wire i_walk_fault;
+wire ifill;
+wire [31:12] ifill_vpn;
+wire ifill_mega;
+// time CSR (2026-11-22)
+wire csr_mcounteren_tm;
+wire csr_scounteren_tm;
+wire [31:12] ifill_ppn;
+wire [4:0] ifill_flags;
 
 
 // io bus for cpu
@@ -432,7 +501,10 @@ cpu_status cpu_status (
 	.rst_pipe_wb(rst_pipe_wb)
 	);
 
-if_stage #(.IWIDTH(IWIDTH)) if_stage (
+if_stage #(.IWIDTH(IWIDTH), .IWAYS(IWAYS)) if_stage (
+	.ic_way_rd(ic_way_rd),
+	.ic_fill_way(ic_fill_way),
+	.ipf_id(ipf_id),
 	.clk(clk),
 	.rst_n(rst_n),
 	.inst_id(inst_id),
@@ -448,7 +520,7 @@ if_stage #(.IWIDTH(IWIDTH)) if_stage (
 	.jump_between_stall(jump_between_stall),
 	//.cmd_mret_ex(cmd_mret_ex),
 	.csr_mepc_ex(csr_mepc_ex),
-	.cmd_sret_ex(cmd_sret_ex),
+	.cmd_sret_ex(sret_jump),
 	.csr_sepc_ex(csr_sepc_ex),
 	.cmd_uret_ex(cmd_uret_ex),
 	.csr_mtvec_ex(csr_mtvec_ex),
@@ -499,7 +571,10 @@ if_stage #(.IWIDTH(IWIDTH)) if_stage (
 	.pc_data(pc_data_dmy)
 	);
 
-id_stage id_stage (
+id_stage #(.SMODE(SMODE)) id_stage (
+	.csr_priv(csr_priv),
+	.csr_mcounteren_tm(csr_mcounteren_tm),
+	.csr_scounteren_tm(csr_scounteren_tm),
 	.clk(clk),
 	.rst_n(rst_n),
 	.inst_id(inst_id),
@@ -542,7 +617,9 @@ id_stage id_stage (
 	.cmd_sret_ex(cmd_sret_ex),
 	.cmd_mret_ex(cmd_mret_ex),
 	.cmd_wfi_ex(cmd_wfi_ex),
+	.cmd_csr_satp_ex(cmd_csr_satp_ex),
 	.illegal_ops_ex(illegal_ops_ex),
+	.ipf_ex(ipf_ex),
 	.inst_ex(inst_ex),
 	.rd_adr_ex(rd_adr_ex),
 	.wbk_rd_reg_ex(wbk_rd_reg_ex),
@@ -597,7 +674,14 @@ id_stage id_stage (
 	.jmp_regs_flush(jmp_regs_flush)
 	);
 
-ex_stage ex_stage (
+ex_stage #(.MMU_EN(MMU_EN), .SMODE(SMODE)) ex_stage (
+	.sret_condition_ex(sret_condition_ex),
+	.sret_jump(sret_jump),
+	.csr_priv(csr_priv),
+	.frc_time(frc_time),
+	.csr_seie(csr_seie),
+	.csr_mcounteren_tm(csr_mcounteren_tm),
+	.csr_scounteren_tm(csr_scounteren_tm),
 	.clk(clk),
 	.rst_n(rst_n),
 	.rs1_data_ex(rs1_data_ex),
@@ -640,7 +724,10 @@ ex_stage ex_stage (
 	.cmd_sret_ex(cmd_sret_ex),
 	.cmd_mret_ex(cmd_mret_ex),
 	.cmd_wfi_ex(cmd_wfi_ex),
+	.iwalk_pend(iwalk_pend),
+	.cmd_csr_satp_ex(cmd_csr_satp_ex),
 	.illegal_ops_ex(illegal_ops_ex),
+	.ipf_ex(ipf_ex),
 	.rd_adr_ex(rd_adr_ex),
 	.wbk_rd_reg_ex(wbk_rd_reg_ex),
 	.hit_rs1_idex_ex(hit_rs1_idex_ex),
@@ -734,6 +821,17 @@ ex_stage ex_stage (
 	.success_scw_ma(success_scw_ma),
 	.cmd_scw_purge_ma(cmd_scw_purge_ma),
 `endif // SUPPORT_A
+	.pf_exc(pf_exc),
+	.pf_store(pf_store),
+	.pf_trap(pf_trap),
+	.csr_satp_mode(csr_satp_mode),
+	.csr_satp_ppn(csr_satp_ppn),
+	.csr_mprv(csr_mprv),
+	.csr_sum(csr_sum),
+	.csr_mxr(csr_mxr),
+	.csr_mpp(csr_mpp),
+	.tlb_flush(tlb_flush),
+	.cmd_amold_ma(cmd_amold_ma),
 	.jmp_purge_ma(jmp_purge_ma),
 	.jmp_purge_ex(jmp_purge_ex),
 	.fencei_wb_purge(fencei_wb_purge),
@@ -780,11 +878,11 @@ mex_stage mex_stage (
 	// execution, corrupting rd-in-rs forms like `mul a5,a5,a4`).
 	// Also cancel one started by the instruction in a fence.i
 	// shadow (fencei_wb_purge) - the retry jump re-executes it.
-	.intexp_cancel_mex(interrupt_condition_ex | timer_condition_ex | fencei_wb_purge)
+	.intexp_cancel_mex(interrupt_condition_ex | timer_condition_ex | fencei_wb_purge | pf_trap)
 	);
 `endif // SUPPORT_M
 
-ma_stage #(.DWIDTH(DWIDTH), .SWIDTH(SWIDTH)) ma_stage (
+ma_stage #(.DWIDTH(DWIDTH), .SWIDTH(SWIDTH), .DWAYS(DWAYS)) ma_stage (
 	.clk(clk),
 	.rst_n(rst_n),
 	.cmd_ld_ma(cmd_ld_ma),
@@ -812,6 +910,10 @@ ma_stage #(.DWIDTH(DWIDTH), .SWIDTH(SWIDTH)) ma_stage (
 	.dc_st_ok(dc_st_ok),
 	.dc_wb_mask(dc_wb_mask),
 	.dc_tag_hit_ma(dc_tag_hit_ma),
+	.dc_way_hit_ma(dc_way_hit_ma),
+	.dc_way_rd(dc_way_rd),
+	.dc_fill_way(dc_fill_way),
+	.dc_rdall_way(dc_rdall_way),
 	.dc_st_wt_ma(dc_st_wt_ma),
 	.dc_cache_wr_ma(dc_cache_wr_ma),
 	.scr_ram_radr(scr_ram_radr),
@@ -847,6 +949,13 @@ ma_stage #(.DWIDTH(DWIDTH), .SWIDTH(SWIDTH)) ma_stage (
 	.success_scw_wb(success_scw_wb),
 	.cmd_scw_purge_wb(cmd_scw_purge_wb),
 `endif // SUPPORT_A
+	.pa_ma(pa_ma),
+	.mmu_ok_ma(mmu_ok_ma),
+	.io_ok_ma(io_ok_ma),
+	.pf_exc(pf_exc),
+	.ptw_rd_sel(ptw_rd_sel),
+	.ptw_pa(ptw_pa),
+	.dc_rdata_raw(dc_rdata_raw),
 	.stall(stall),
 	.stall_1shot(stall_1shot),
 	.stall_1shot_dly(stall_1shot_dly),
@@ -927,7 +1036,7 @@ forwarding forwarding (
 	//.g_interrupt(g_interrupt)
 	//);
 
-lsu_stage #(.DWIDTH(DWIDTH)) lsu_stage (
+lsu_stage #(.DWIDTH(DWIDTH), .DWAYS(DWAYS)) lsu_stage (
 	.clk(clk),
 	.rst_n(rst_n),
 	.rd_data_ex(rd_data_ex),
@@ -946,6 +1055,10 @@ lsu_stage #(.DWIDTH(DWIDTH)) lsu_stage (
 	.dc_st_ok(dc_st_ok),
 	.dc_wb_mask(dc_wb_mask),
 	.dc_tag_hit_ma(dc_tag_hit_ma),
+	.dc_way_hit_ma(dc_way_hit_ma),
+	.dc_way_rd(dc_way_rd),
+	.dc_fill_way(dc_fill_way),
+	.dc_rdall_way(dc_rdall_way),
 	.dc_st_wt_ma(dc_st_wt_ma),
 	.dc_cache_wr_ma(dc_cache_wr_ma),
 	.dc_cache_clr_bits(1'b0), // temp
@@ -966,10 +1079,53 @@ lsu_stage #(.DWIDTH(DWIDTH)) lsu_stage (
 	.start_dcflush(start_dcflush),
 	.dcflush_running(dcflush_running),
 	.dc_wbback_state(dc_wbback_state),
+	.trans_on(mmu_trans_on),
+	.satp_ppn(csr_satp_ppn),
+	.mmu_priv_u(mmu_priv_u),
+	.mmu_sum(csr_sum),
+	.mmu_mxr(csr_mxr),
+	.cmd_amold_ma(cmd_amold_ma),
+	.tlb_flush(tlb_flush),
+	.dc_rdata_raw(dc_rdata_raw),
+	.ptw_rd_sel(ptw_rd_sel),
+	.ptw_pa(ptw_pa),
+	.pa_ma(pa_ma),
+	.mmu_ok_ma(mmu_ok_ma),
+	.io_ok_ma(io_ok_ma),
+	.pf_exc(pf_exc),
+	.pf_store(pf_store),
+	.i_walk_busy(i_walk_busy),
+	.i_walk_req(i_walk_req),
+	.i_walk_va(i_walk_va),
+	.i_walk_done(i_walk_done),
+	.i_walk_fault(i_walk_fault),
+	.ifill(ifill),
+	.ifill_vpn(ifill_vpn),
+	.ifill_mega(ifill_mega),
+	.ifill_ppn(ifill_ppn),
+	.ifill_flags(ifill_flags),
 	.rst_pipe(rst_pipe)
 	);
 
-ilu_stage #(.IWIDTH(IWIDTH)) ilu_stage (
+ilu_stage #(.IWIDTH(IWIDTH), .IWAYS(IWAYS)) ilu_stage (
+	.ic_way_rd(ic_way_rd),
+	.ic_fill_way(ic_fill_way),
+	.itrans_on(itrans_on),
+	.i_priv_u(i_priv_u),
+	.tlb_flush(tlb_flush),
+	.ipf_clr(jmp_purge_ex),
+	.i_walk_busy(i_walk_busy),
+	.iwalk_pend(iwalk_pend),
+	.ipf_id(ipf_id),
+	.i_walk_req(i_walk_req),
+	.i_walk_va(i_walk_va),
+	.i_walk_done(i_walk_done),
+	.i_walk_fault(i_walk_fault),
+	.ifill(ifill),
+	.ifill_vpn(ifill_vpn),
+	.ifill_mega(ifill_mega),
+	.ifill_ppn(ifill_ppn),
+	.ifill_flags(ifill_flags),
 	.clk(clk),
 	.rst_n(rst_n),
 	.pc_if(pc_if),

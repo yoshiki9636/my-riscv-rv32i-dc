@@ -29,7 +29,8 @@
 `endif
 
 module if_stage
-	#(parameter IWIDTH = 14)
+	#(parameter IWIDTH = 14,
+	  parameter IWAYS = 1)   // I$ ways : 1 / 2 / 4 / 8 (2026-11-22)
 	(
 	input clk,
 	input rst_n,
@@ -84,6 +85,10 @@ module if_stage
 
 	// from/to ilu
 	input [IWIDTH-3:0] ic_ram_wadr_all,
+	// I$ ways / ITLB (2026-11-22)
+	input [7:0] ic_way_rd,        // way that hits for the ID fetch
+	input [7:0] ic_fill_way,      // refill write way (one hot)
+	input ipf_id,                 // the ID fetch takes an instruction page fault
 
 	output [31:2] pc_if,
 	output reg [31:2] pc_id_pre,
@@ -156,6 +161,20 @@ always @ (posedge clk or negedge rst_n) begin
 end
 
 reg use_collision;
+reg jump_under_ic_stall;   // (declared here : used by stall_ld_ex_smpl)
+reg [3:0] cache_miss_current;  // I/D stall sync state (declared here : used by stall_ld_ex_smpl)
+// MMU (2026-11-22) : a short D stall (micro-DTLB miss, 4 cycles) can start AND
+// end inside an I$ miss (I/D sync state ISWD, the D stall ends first : "not
+// occured" without the MMU).  The stalled ID instruction (captured for the
+// load/store replay) is NOT delivered there : it is handled like the existing
+// "D stall over, I stall goes on" case (ISAF) and delivered once from
+// inst_roll at the end of the I$ miss.  Delivering it inside the I$ miss ran
+// it twice (Linux vprintk_store : the stack canary "xor"), paired the next
+// instruction with the old PC (a branch to a wrong target, rnd seed 3) or used
+// a stale load result (load-use, rnd seed 44).  Registers only (timing) : the
+// I$ miss goes on = not its LDRD cycle (ic_stall_fin2).
+wire iswd_dfin_replay;
+wire ic_fin_after_dc;      // (declared here : used by inst_roll)
 reg [31:2] pc_if_pre;
 
 // FIX (2026-10-28): exception traps (g_exception: illegal instruction,
@@ -288,19 +307,48 @@ inst_1r1w #(.IWIDTH(IWIDTH)) inst_1r1w (
 	.ram_wen(i_ram_wen)
 	);
 */
+// I$ ways (2026-11-22) : one instruction RAM per way, the ID fetch selects
+// its way with ic_way_rd (way 0 when no way hits : IWAYS = 1 is the original).
+// ITLB (2026-11-22) : a faulting fetch delivers the instruction page fault
+// marker (IPF_MARKER : a reserved encoding, bits[6:0] = 1111111 is not a
+// 32 bit instruction).  It travels with its PC through inst_roll /
+// inst_collision; id_stage turns it into an illegal instruction with cause 12.
+`define IPF_MARKER 32'h0BAD_007F
+wire [IWAYS*32-1:0] inst_rdata_w;
+
+genvar gw;
+generate
+for (gw = 0; gw < IWAYS; gw = gw + 1) begin : iway
 inst_ram #(.IWIDTH(IWIDTH)) inst_ram (
 	.clk(clk),
 	.rst_n(rst_n),
 	.ram_radr_part(iram_radr),
-	.ram_rdata(inst_rdata_id),
-	// direct write from monitor unsupported
-	//.ram_wadr(i_ram_wadr),
-	//.ram_wdata(i_ram_wdata),
-	//.ram_wen(i_ram_wen),
+	.ram_rdata(inst_rdata_w[gw*32 +: 32]),
 	.ram_wadr_all(ic_ram_wadr_all),
 	.ram_wdata_all(ic_rdat_m_data),
-	.ram_wen_all(ic_rdat_m_valid)
+	.ram_wen_all(ic_rdat_m_valid & ic_fill_way[gw])
 	);
+end
+endgenerate
+
+function [31:0] sel_inst;
+input [7:0] hit;
+input [IWAYS*32-1:0] d;
+integer k;
+reg any;
+begin
+	sel_inst = 32'd0;
+	any = 1'b0;
+	for (k = 1; k < IWAYS; k = k + 1) begin
+		sel_inst = sel_inst | ({ 32{ hit[k] }} & d[k*32 +: 32]);
+		any = any | hit[k];
+	end
+	sel_inst = sel_inst | ({ 32{ ~any }} & d[31:0]);   // way 0 (or no hit)
+end
+endfunction
+
+wire [31:0] inst_rdata_way = sel_inst(ic_way_rd, inst_rdata_w);
+assign inst_rdata_id = ipf_id ? `IPF_MARKER : inst_rdata_way;
 
 reg [31:0] inst_roll;
 reg [31:0] inst_collision;
@@ -320,7 +368,12 @@ always @ (posedge clk or negedge rst_n) begin
         inst_roll <= 32'h0000_0013;	
 	else if (inst_roll_smpl_tim1|inst_roll_smpl_tim2|inst_roll_smpl_tim3)
         inst_roll <= inst_rdata_id;
-	else if (~ic_stall & ( stall_1shot | ~stall_dly & stall_ld ))
+	// MMU (2026-11-22) : an I stall ending (ISAF : the D stall was over) in the
+	// cycle a new D stall starts ("not occured" without the MMU : short ITLB /
+	// micro-DTLB stalls) : inst_roll holds the stalled ID instruction that
+	// ic_fin_after_dc delivers, keep it for the new D stall (it was replaced by
+	// the next fetch and lost : rnd seed 44)
+	else if (~ic_stall & ( stall_1shot | ~stall_dly & stall_ld ) & ~(ic_fin_after_dc & stall))
         inst_roll <= inst_rdata_id;
 end
 
@@ -400,10 +453,22 @@ end
 // inst_collision for that same cycle (nonblocking assignment: this
 // clear takes effect for the FOLLOWING cycle), so exactly one correct
 // post-mask delivery is guaranteed before use_collision finally clears.
+// FIX (2026-11-22): a D$ flush (fence.i) that starts while the I$ is
+// missing sets use_collision (inst_collision_smpl1 on the flush's
+// stall_1shot), but the flush ends FLSH -> IDLE without dc_stall_fin2, so
+// use_collision was never cleared: after the fence.i retry jump, ID kept
+// delivering the stale pc_collision / inst_collision and EX executed it
+// every cycle while IF prefetched forever.  Seen with a D$ miss on the
+// instruction right before fence.i while the I$ is cold after an earlier
+// fence.i (sim_mmu/tests/t05_fencei_dmiss.S, NOFS=2/3).  The retry jump
+// (fencei_cond) discards the ID instruction, so the collision state is
+// cleared there.
 always @ (posedge clk or negedge rst_n) begin
 	if (~rst_n)
         use_collision <= 1'b0;
 	else if (rst_pipe)
+        use_collision <= 1'b0;
+	else if (fencei_cond)
         use_collision <= 1'b0;
 	else if (dc_stall_fin2 & ~jump_under_ic_stall)
         use_collision <= 1'b0;
@@ -418,6 +483,8 @@ always @ (posedge clk or negedge rst_n) begin
 	if (~rst_n)
         use_collision_clear_pending <= 1'b0;
 	else if (rst_pipe)
+        use_collision_clear_pending <= 1'b0;
+	else if (fencei_cond)
         use_collision_clear_pending <= 1'b0;
 	else if (use_collision_clear_pending & ~jump_under_ic_stall)
         use_collision_clear_pending <= 1'b0; // consumed this cycle, see use_collision above
@@ -491,9 +558,7 @@ assign inst_id = ((ic_after_dc == 3'b011) & ic_stall_fin2) ? use_collision ? ins
                  inst_rdata_id; // other condisitons
 */
 wire dc_fin_after_ic;
-wire ic_fin_after_dc;
 wire syn_fin;
-reg jump_under_ic_stall;
 wire inst_masked_in_icdc_sync_start;
 //reg inst_mask_condition_with_jmp_lat;
 
@@ -501,6 +566,8 @@ assign inst_id =
                  // ID-stage jump prediction: the fall-through instruction
                  // after a predicted jump is replaced by NOP
                  pred_kill_id ? 32'h0000_0013 :
+                 // MMU (2026-11-22) : no replay inside the I$ miss (see iswd_dfin_replay)
+                 iswd_dfin_replay ? 32'h0000_0013 :
                  //(inst_masked_in_icdc_sync_start | inst_mask_condition_with_jmp_lat) ? 32'h0000_0013 :
                  (inst_masked_in_icdc_sync_start) ? 32'h0000_0013 :
                  // FPGA (2026-07-17): close a remaining hole in the 2026-07-16
@@ -537,7 +604,12 @@ end
 // pred_hit_ex : a jump predicted in ID is confirmed in EX.  The next EX slot
 // is the killed fall-through NOP, so mepc must be the target (post_pc_ex)
 // for an interrupt taken there, same as after a taken jump.
-wire jump_only = jmp_condition_ex | mret_condition_ex | fencei_cond | pred_hit_ex;
+// S/U-mode (2026-11-22) : cmd_sret_ex is ex_stage's sret_jump (qualified sret)
+// 2026-11-23 : trap redirects (interrupt / ecall / exception) are included :
+// after a trap to S an M interrupt can be taken in the next empty slot and
+// must save the trap vector (csr_array post_pc_ex) as mepc.
+wire jump_only = jmp_condition_ex | mret_condition_ex | cmd_sret_ex | fencei_cond | pred_hit_ex |
+                 intr_ecall_exception | ecall_condition_ex | exc_redirect;
 
 always @ (posedge clk or negedge rst_n) begin   
 	if (~rst_n) begin
@@ -600,7 +672,7 @@ assign post_jump_cmd_cond = jump_only_c1 | jump_only_c2;
 `define IDST_SYAD 4'b1101
 
 // Request channel manager state machine
-reg [3:0] cache_miss_current;
+//reg [3:0] cache_miss_current;  (declared at the top)
 
 function [3:0] cache_miss_decode;
 input [3:0] cache_miss_current;
@@ -708,9 +780,16 @@ endfunction
 
 wire [3:0] cache_miss_next = cache_miss_decode( cache_miss_current, ic_stall, stall );
 
+assign iswd_dfin_replay = (cache_miss_current == `IDST_ISWD) & ~ic_stall_fin2 & dc_stall_fin2 &
+                          use_collision & ~jump_under_ic_stall;
+
 always @ (posedge clk or negedge rst_n) begin
     if (~rst_n)
         cache_miss_current <= `IDST_IDLE;
+	// MMU (2026-11-22) : the D stall ended inside the I$ miss (iswd_dfin_replay) :
+	// "D stall over, I stall goes on" (ISAF), inst_roll is delivered at its end
+	else if (iswd_dfin_replay)
+        cache_miss_current <= `IDST_ISAF;
     else
         cache_miss_current <= cache_miss_next;
 end
@@ -726,7 +805,14 @@ assign inst_roll_smpl_tim3 = (cache_miss_next == `IDST_SYAD)&(cache_miss_current
 
 assign inst_collision_smpl1 = (cache_miss_next == `IDST_ISWD)&(cache_miss_current == `IDST_ISAF);
 
-assign inst_masked_in_icdc_sync_start = (cache_miss_current == `IDST_SYWB);
+// MMU (2026-11-22) : an I stall and a D stall that start in the same cycle
+// (SYWB) can also END in the same cycle now (ITLB hit : ITL1 -> ICRP -> ICW3
+// -> LDRD and micro-DTLB miss / DTLB hit : TLBL -> RPCK -> DCW3 -> LDRD, both 5
+// cycles; "not occured" without the MMU).  The load/store replay
+// (use_collision) delivers the load-use stalled instruction in that last
+// cycle : it must not be masked (the "addi" of Linux preempt_disable after
+// "lw a5, 4(tp)" was lost : preempt_count went negative).
+assign inst_masked_in_icdc_sync_start = (cache_miss_current == `IDST_SYWB) & (ic_stall | stall);
 
 
 //wire inst_mask_condition_with_jmp = ((cache_miss_current == `IDST_SYWB)|(cache_miss_current == `IDST_DSWI)) & jmp_condition_ex;

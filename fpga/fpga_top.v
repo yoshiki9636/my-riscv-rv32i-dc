@@ -33,19 +33,40 @@
 `endif
 
 // cache / scratch size per board
+//   D$ (lab7_mmu, 2026-11-22) : FT_DWAYS ways (1 / 2 / 4 / 8) of 2^(FT_DWIDTH+2)
+//   bytes each.  D$ size = FT_DWAYS * 2^(FT_DWIDTH+2).
+//   The MMU needs FT_DWIDTH <= 10 (1 way <= 4KB, VIPT without aliases).  With
+//   FT_DWIDTH > 10 the MMU is disabled (satp.MODE reads 0) : e.g. the original
+//   Arty setting FT_DWIDTH 12 / FT_DWAYS 1 (16KB direct mapped, no MMU).
+//   FT_DWAYS 1 is the original direct mapped D$.
+//   I$ (2026-11-22) : FT_IWAYS ways (1 / 2 / 4 / 8) of 2^(FT_IWIDTH+2) bytes each.
+//   The MMU (ITLB) needs FT_IWIDTH <= 10 too (otherwise the MMU is disabled).
+//   FT_SMODE (2026-11-22) : 1 = S-mode / U-mode, trap delegation (MMU Linux),
+//   0 = M-mode only (the original behavior : mret always returns to M)
 `ifdef BOARD_CMOD_A7
   `define FT_IWIDTH 10
+  `define FT_IWAYS 1
   `define FT_DWIDTH 10
+  `define FT_DWAYS 1
+  `define FT_SMODE 0
   `define FT_SWIDTH 4
 `elsif BOARD_TANG_PRIMER_25K
   // GW5A-25 (23K LUT4) : I$ / D$ 4KB. the entry valid / dirty bits are flip-flops
   //   (2**(WIDTH-2) entries each) : 12 does not fit (LUT 92%, CLS 98%, PnR fails)
+  //   (FT_DWAYS 4 has the same number of valid / dirty flip-flops as 12)
   `define FT_IWIDTH 10
+  `define FT_IWAYS 1
   `define FT_DWIDTH 10
+  `define FT_DWAYS 1
+  `define FT_SMODE 0
   `define FT_SWIDTH 13
 `else // BOARD_ARTY_A7
-  `define FT_IWIDTH 12
-  `define FT_DWIDTH 12
+  // I$ / D$ 16KB : 4KB x 4 way (VIPT with the MMU)
+  `define FT_IWIDTH 10
+  `define FT_IWAYS 4
+  `define FT_DWIDTH 10
+  `define FT_DWAYS 4
+  `define FT_SMODE 1
   `define FT_SWIDTH 13
 `endif
 
@@ -595,6 +616,8 @@ wire csr_rmie;
 wire csr_meie;
 wire frc_cntr_val_leq;
 wire frc_cntr_val_leq_1shot;
+wire [63:0] frc_time;   // time CSR (2026-11-22)
+wire csr_seie;          // mie.SEIE -> interrupter (2026-11-22)
 
 // spi select signal : SPI output is muxed to rgb_led[2:0] in io_led
 wire spi_select_io;
@@ -727,7 +750,7 @@ wire g_interrupt;
 //wire ic_stall;
 wire stall;
 
-cpu_top #(.DWIDTH(DWIDTH), .IWIDTH(IWIDTH), .SWIDTH(SWIDTH)) cpu_top (
+cpu_top #(.DWIDTH(DWIDTH), .IWIDTH(IWIDTH), .SWIDTH(SWIDTH), .DWAYS(`FT_DWAYS), .SMODE(`FT_SMODE), .IWAYS(`FT_IWAYS)) cpu_top (
 	.clk(clk),
 	.rst_n(rst_n),
 	.init_calib_complete(init_calib_complete),
@@ -830,6 +853,8 @@ cpu_top #(.DWIDTH(DWIDTH), .IWIDTH(IWIDTH), .SWIDTH(SWIDTH)) cpu_top (
 	.csr_mtie(csr_mtie),
 	.frc_cntr_val_leq(frc_cntr_val_leq),
     .frc_cntr_val_leq_1shot(frc_cntr_val_leq_1shot),
+    .frc_time(frc_time),
+    .csr_seie(csr_seie),
     .csr_rmie(csr_rmie),
     .csr_meie(csr_meie),
     .g_interrupt_1shot(g_interrupt_1shot),
@@ -1249,6 +1274,7 @@ io_frc io_frc (
     .csr_rmie(csr_rmie),
     .frc_cntr_val_leq(frc_cntr_val_leq),
     .frc_cntr_val_leq_1shot(frc_cntr_val_leq_1shot),
+    .frc_time(frc_time),
     .stall(stall)
     );
 
@@ -1260,6 +1286,7 @@ interrupter interrupter (
     .ext_uart2_interrpt_1shot(ext_uart2_interrpt_1shot),
     .csr_rmie(csr_rmie),
     .csr_meie(csr_meie),
+    .csr_seie(csr_seie),
     .g_interrupt_1shot(g_interrupt_1shot),
     .g_interrupt(g_interrupt),
     //.ic_stall(ic_stall),

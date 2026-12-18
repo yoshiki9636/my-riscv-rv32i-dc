@@ -11,7 +11,10 @@
 `define SUPPORT_M
 `define SUPPORT_A
 
-module ex_stage(
+module ex_stage
+	#(parameter MMU_EN = 1,  // 0 : satp.MODE is fixed to 0 (2026-11-22)
+	  parameter SMODE = 0)   // 1 : S-mode / U-mode (2026-11-22)
+	(
 	input clk,
 	input rst_n,
 
@@ -58,7 +61,10 @@ module ex_stage(
     input cmd_sret_ex,
     input cmd_mret_ex,
     input cmd_wfi_ex,
+    input cmd_csr_satp_ex,      // CSR instruction on satp (SMODE, 2026-11-22)
+    input iwalk_pend,           // ITLB miss in progress : hold interrupts (2026-11-22)
     input illegal_ops_ex,
+    input ipf_ex,               // instruction page fault (2026-11-22)
 	input [4:0] rd_adr_ex,
 	input wbk_rd_reg_ex,
 	// from forwarding
@@ -172,6 +178,28 @@ module ex_stage(
 	output reg cmd_scw_purge_ma,
 `endif // SUPPORT_A
 
+	// MMU (2026-11-22)
+	input pf_exc,               // page fault of the MA access (lsu_stage PFX state)
+	input pf_store,
+	output pf_trap,             // page fault trap is taken in this cycle (part of g_exception)
+	output csr_satp_mode,
+	output [19:0] csr_satp_ppn,
+	output csr_mprv,
+	output csr_sum,
+	output csr_mxr,
+	output [1:0] csr_mpp,
+	output tlb_flush,           // sfence.vma
+	// S/U-mode (2026-11-22)
+	output sret_condition_ex,   // sret executed
+	output sret_jump,           // to if_stage (SMODE=0 : raw cmd_sret_ex as before)
+	output [1:0] csr_priv,      // current privilege level
+	// time CSR / SEIP (2026-11-22)
+	input [63:0] frc_time,
+	output csr_seie,
+	output csr_mcounteren_tm,
+	output csr_scounteren_tm,
+	output reg cmd_amold_ma,    // MA access is the load phase of an AMO
+
 	// to ID
 	output reg jmp_purge_ma,
 	output jmp_purge_ex,
@@ -204,7 +232,21 @@ wire [31:0] rs2_sel;
 // for A instructions
 //assign jmp_purge_ex = jmp_condition_ex | ecall_condition_ex | mret_condition_ex | interrupt_condition_ex | timer_condition_ex | fencei_cond;
 
+// S/U-mode (2026-11-22) : interrupt_condition_ex (output) = M external interrupt
+// (ext_int_condition_ex) | S-level interrupt (sint_condition_ex)
+wire ext_int_condition_ex;
+wire sint_condition_ex;
+wire csr_sint_pend;
+wire csr_m_ie;
+wire csr_rmie_raw;
+assign csr_rmie = csr_m_ie;   // io_frc / interrupter : M interrupts are enabled below M-mode
 wire intexp_purge_ex = interrupt_condition_ex | timer_condition_ex | g_exception;
+// timing (2026-11-22) : intexp_purge_ex without the misaligned load/store
+// exception.  misal_ld_ex / misal_st_ex need cmd_ld_ex / cmd_st_ex, so they are
+// always 0 while an AMO / lr.w / sc.w is in EX : the AMO / LR / SC terms below
+// use this one (same result).  It cuts the path forwarded load data -> rs1_sel
+// -> misaligned check -> g_exception -> amo_cmds -> amo_stall -> ic_stall.
+wire intexp_purge_nomisal = interrupt_condition_ex | timer_condition_ex | illegal_ops_ex | pf_trap;
 
 // FPGA FIX (2026-07-19): fence.i executes as: EX(fence.i) -> full D$ flush
 // (dc_stall for its whole duration) -> fencei_dcflush_end -> 2 cycles ->
@@ -240,13 +282,13 @@ reg jmp_purge_ma2;
 
 `ifdef SUPPORT_A
 // lr.w cmd
-wire cmd_lrw_purge = cmd_lrw_ex  & ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2; 
+wire cmd_lrw_purge = cmd_lrw_ex  & ~intexp_purge_nomisal & ~jmp_purge_ma & ~jmp_purge_ma2; 
 
 // lr.w / sc.w
 // FIX (2026-10-28): drop the reservation on every trap entry and on mret,
 // so an sc.w can never succeed on a reservation taken in another context
 // (e.g. an lr.w left behind by an ISR or another task).
-wire resv_clr_trap = interrupt_condition_ex | timer_condition_ex | ecall_condition_ex | g_exception | mret_condition_ex;
+wire resv_clr_trap = interrupt_condition_ex | timer_condition_ex | ecall_condition_ex | g_exception | mret_condition_ex | sret_condition_ex;
 reg resv_flg;
 reg [31:0] resv_adr;
 wire reset_flg_cond;
@@ -278,24 +320,24 @@ wire [31:0] rd_data_ex_pre;
 assign reset_flg_cond = (cmd_scw_ex | (cmd_st_ex & (resv_adr[29:2] == rd_data_ex_pre[29:2]))) & ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2;
 
 // sc.w conditions
-wire success_scw = cmd_scw_ex & resv_flg & ~intexp_purge_ex & ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2;
+wire success_scw = cmd_scw_ex & resv_flg & ~intexp_purge_nomisal & ~jmp_purge_ma & ~jmp_purge_ma2;
 //wire cmd_scw_hit = success_scw & (resv_adr[31:2] == rs1_sel[31:2]);
 wire cmd_scw_hit = success_scw & (resv_adr[29:2] == rd_data_ex_pre[29:2]);
 
 // sc.w write back to register
-wire cmd_scw_purge = cmd_scw_ex & ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2; 
+wire cmd_scw_purge = cmd_scw_ex & ~intexp_purge_nomisal & ~jmp_purge_ma & ~jmp_purge_ma2; 
 
 // amo instructions
 
-wire cmd_amoswapw_pur = ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2 & cmd_amoswapw_ex;
-wire cmd_amoaddw_pur = ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2 & cmd_amoaddw_ex;
-wire cmd_amoxorw_pur = ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2 & cmd_amoxorw_ex;
-wire cmd_amoandw_pur = ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2 & cmd_amoandw_ex;
-wire cmd_amoorw_pur = ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2 & cmd_amoorw_ex;
-wire cmd_amominw_pur = ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2 & cmd_amominw_ex;
-wire cmd_amomaxw_pur = ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2 & cmd_amomaxw_ex;
-wire cmd_amominuw_pur = ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2 & cmd_amominuw_ex;
-wire cmd_amomaxuw_pur = ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2 & cmd_amomaxuw_ex;
+wire cmd_amoswapw_pur = ~intexp_purge_nomisal & ~jmp_purge_ma & ~jmp_purge_ma2 & cmd_amoswapw_ex;
+wire cmd_amoaddw_pur = ~intexp_purge_nomisal & ~jmp_purge_ma & ~jmp_purge_ma2 & cmd_amoaddw_ex;
+wire cmd_amoxorw_pur = ~intexp_purge_nomisal & ~jmp_purge_ma & ~jmp_purge_ma2 & cmd_amoxorw_ex;
+wire cmd_amoandw_pur = ~intexp_purge_nomisal & ~jmp_purge_ma & ~jmp_purge_ma2 & cmd_amoandw_ex;
+wire cmd_amoorw_pur = ~intexp_purge_nomisal & ~jmp_purge_ma & ~jmp_purge_ma2 & cmd_amoorw_ex;
+wire cmd_amominw_pur = ~intexp_purge_nomisal & ~jmp_purge_ma & ~jmp_purge_ma2 & cmd_amominw_ex;
+wire cmd_amomaxw_pur = ~intexp_purge_nomisal & ~jmp_purge_ma & ~jmp_purge_ma2 & cmd_amomaxw_ex;
+wire cmd_amominuw_pur = ~intexp_purge_nomisal & ~jmp_purge_ma & ~jmp_purge_ma2 & cmd_amominuw_ex;
+wire cmd_amomaxuw_pur = ~intexp_purge_nomisal & ~jmp_purge_ma & ~jmp_purge_ma2 & cmd_amomaxuw_ex;
 
 wire amo_cmds = cmd_amoswapw_pur | cmd_amoaddw_pur | cmd_amoxorw_pur | cmd_amoandw_pur | cmd_amoorw_pur | cmd_amominw_pur | cmd_amomaxw_pur | cmd_amominuw_pur | cmd_amomaxuw_pur;
 
@@ -354,6 +396,46 @@ always @ (posedge clk or negedge rst_n) begin
 end
 
 wire amo_term = (amo_current != `AMO_IDLE);
+
+// ---------------------------------------------------------------------------
+// MMU page fault trap (2026-11-22)
+//   pf_exc (lsu_stage PFX) is a ~stall cycle with the faulting load/store in
+//   MA.  For a normal load/store the trap is taken right there (pf_now).
+//   For the load phase of an AMO the AMO state machine is already running and
+//   the front end is held by amo_stall (ic_stall); aborting it there leaves
+//   if_stage without amo_stall_fin.  So the AMO runs to the end with its store
+//   masked (amo_pf_pend) and the trap is taken in the first ~stall cycle after
+//   it (pf_late, same timing as an interrupt held by amo_busy), with the
+//   saved PC / VA of the AMO.  (The AMO store phase can not fault : its load
+//   phase was checked as a store and the TLB entry is still there.)
+// ---------------------------------------------------------------------------
+reg amo_pf_pend;
+reg [31:2] amo_pf_pc;
+reg [31:0] amo_pf_va;
+wire pf_amo = pf_exc & cmd_amold_ma;
+wire pf_now = pf_exc & ~cmd_amold_ma;
+wire pf_late = amo_pf_pend & ~stall & ~amo_term;
+assign pf_trap = pf_now | pf_late;
+
+always @ (posedge clk or negedge rst_n) begin
+	if (~rst_n) begin
+		amo_pf_pend <= 1'b0;
+		amo_pf_pc <= 30'd0;
+		amo_pf_va <= 32'd0;
+	end
+	else if (pf_amo) begin
+		amo_pf_pend <= 1'b1;
+		amo_pf_pc <= pc_ma;
+		amo_pf_va <= rd_data_ma;
+	end
+	else if (pf_late) begin
+		amo_pf_pend <= 1'b0;
+	end
+end
+
+wire pf_csr_store = pf_late | pf_store;
+wire [31:0] pf_csr_va = pf_late ? amo_pf_va : rd_data_ma;
+wire [31:2] pf_csr_pc = pf_late ? amo_pf_pc : pc_ma;
 wire amo_wb_term = (amo_current == `AMO_LDWB);
 wire amo_ex_term = (amo_current == `AMO_EXEC);
 wire amo_st_term = (amo_current == `AMO_STOR);
@@ -502,7 +584,7 @@ wire [31:0] br_ofs = {{ 19{ br_ofs_ex[12] }}, br_ofs_ex, 1'b0 };
 
 `ifdef SUPPORT_A
 assign cmd_ld_pur = (cmd_ld_ex | cmd_lrw_ex | amo_ld_cmd) & ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2;
-assign cmd_st_pur = (cmd_st_ex | amo_st_cmd) & ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2;
+assign cmd_st_pur = (cmd_st_ex | (amo_st_cmd & ~amo_pf_pend)) & ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2;
 `else // SUPPORT_A
 wire cmd_ld_pur = cmd_ld_ex & ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2;
 wire cmd_st_pur = cmd_st_ex & ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2;
@@ -555,8 +637,22 @@ assign rs2_fwd = stall_dly ? rs2_fwd_keep : rs2_fwd_raw;
 // ALU selector
 assign rs1_sel = ~nohit_rs1_ex ? rs1_fwd : rs1_data_ex;
 
-assign rs2_sel = (cmd_ld_pur | cmd_alui_ex) ? ld_alui_ofs :
-					  cmd_st_pur ? st_ofs :
+// timing (2026-11-22) : the operand / ALU selection uses the decode WITHOUT
+// the purge terms (cmd_ld_sel / cmd_st_sel).  A purged instruction is
+// masked anyway (cmd_ld_ma / cmd_st_ma / wbk are cleared), so only its
+// discarded rd_data_ex changes.  It cuts the paths
+//   forwarded load data -> misaligned -> g_exception -> cmd_ld_pur -> rs2_sel
+//   dc_stall -> stall -> interrupt_condition_ex -> cmd_ld_pur -> rs2_sel
+// -> address adder -> D$ tag RAM address.
+`ifdef SUPPORT_A
+wire cmd_ld_sel = cmd_ld_ex | cmd_lrw_ex | amo_ld_cmd;
+wire cmd_st_sel = cmd_st_ex | amo_st_cmd;
+`else // SUPPORT_A
+wire cmd_ld_sel = cmd_ld_ex;
+wire cmd_st_sel = cmd_st_ex;
+`endif // SUPPORT_A
+assign rs2_sel = (cmd_ld_sel | cmd_alui_ex) ? ld_alui_ofs :
+					  cmd_st_sel ? st_ofs :
 					  //cmd_st_ex ? st_ofs :
 					  cmd_alui_shamt_ex ? shamt :
 					   ~nohit_rs2_ex ? rs2_fwd : rs2_data_ex;
@@ -675,7 +771,7 @@ wire misal_st_ex = misal_ok_ex & cmd_st_ex;
 // TIMER_INTERVAL=13001).  Only a mul/div that really executes may latch.
 wire div_stall_start_pur = div_stall_start & ~jmp_purge_ma & ~jmp_purge_ma2;
 
-csr_array csr_array(
+csr_array #(.MMU_EN(MMU_EN), .SMODE(SMODE)) csr_array(
 	.clk(clk),
 	.rst_n(rst_n),
 	.cmd_csr_ex(cmd_csr_pur),
@@ -688,10 +784,11 @@ csr_array csr_array(
 	.g_interrupt(g_interrupt),
 	.frc_cntr_val_leq(frc_cntr_val_leq),
 	//.g_interrupt_1shot(g_interrupt_1shot),
-	.interrupt_condition_ex(interrupt_condition_ex),
+	.interrupt_condition_ex(ext_int_condition_ex),
 	.timer_condition_ex(timer_condition_ex),
 	.post_jump_cmd_cond(post_jump_cmd_cond),
 	.illegal_ops_ex(illegal_ops_ex),
+	.ipf_ex(ipf_ex),
 	.illegal_ops_inst(illegal_ops_inst), // new
 	.misal_ld_ex(misal_ld_ex),
 	.misal_st_ex(misal_st_ex),
@@ -705,7 +802,7 @@ csr_array csr_array(
 	.cmd_mret_ex(mret_condition_ex),
 	.cmd_sret_ex(cmd_sret_ex),
 	.cmd_uret_ex(cmd_uret_ex),
-	.csr_rmie(csr_rmie), // new
+	.csr_rmie(csr_rmie_raw), // new
 	.csr_meie(csr_meie),
 	.csr_mtie(csr_mtie),
 	.csr_msie(csr_msie),
@@ -725,6 +822,26 @@ csr_array csr_array(
 	.div_stall_dly(div_stall_dly),
 `endif // SUPPORT_M
 	.stall(stall),
+	.pf_exc(pf_trap),
+	.pf_store(pf_csr_store),
+	.pf_va(pf_csr_va),
+	.pc_ma(pf_csr_pc),
+	.csr_satp_mode(csr_satp_mode),
+	.csr_satp_ppn(csr_satp_ppn),
+	.csr_mprv(csr_mprv),
+	.csr_sum(csr_sum),
+	.csr_mxr(csr_mxr),
+	.csr_mpp_o(csr_mpp),
+	.sret_condition_ex(sret_condition_ex),
+	.sint_condition_ex(sint_condition_ex),
+	.csr_sint_pend(csr_sint_pend),
+	.csr_m_ie(csr_m_ie),
+	.iwalk_pend(iwalk_pend),
+	.csr_priv(csr_priv),
+	.frc_time(frc_time),
+	.csr_seie(csr_seie),
+	.csr_mcounteren_tm(csr_mcounteren_tm),
+	.csr_scounteren_tm(csr_scounteren_tm),
 	.csr_radr_en_mon(csr_radr_en_mon), // new
 	.csr_radr_mon(csr_radr_mon), // new
 	.csr_wadr_mon(csr_wadr_mon), // new
@@ -741,6 +858,7 @@ exception exception (
 	.illegal_ops_ex(illegal_ops_ex),
 	.misal_ld_ex(misal_ld_ex),
 	.misal_st_ex(misal_st_ex),
+	.pf_exc(pf_trap),
 	.g_exception(g_exception)
 	);
 
@@ -748,7 +866,7 @@ exception exception (
 // ALU
 
 wire [2:0] alu_code = alu_code_ex & { 3{ ~(cmd_alu_ex & cmd_alui_ex & cmd_alui_shamt_ex) }};
-wire cmd_stld = cmd_st_pur | cmd_ld_pur;
+wire cmd_stld = cmd_st_sel | cmd_ld_sel;   // timing (2026-11-22) : see rs2_sel
 //wire cmd_stld = cmd_st_ex | cmd_ld_pur;
 
 function [31:0] alu_selector;
@@ -975,8 +1093,13 @@ end
 // fall-through PC (pc_ex + 4).  The select only uses registered signals
 // (pred_ex & cmd_br_ex), so the branch compare stays off this path; when the
 // predicted branch IS taken, jmp_adr_ex is unused (no EX redirect).
+// A CSR instruction on satp and sfence.vma (S/U-mode, 2026-11-22) also redirect
+// to pc_ex + 4 : the instructions after them were fetched with the old
+// translation (Linux relocate_enable_mmu relies on the fetch right after the
+// satp write trapping to stvec when VA != PA; sfence.vma flushes the
+// micro-ITLB under the fetch slots behind it).
 assign jmp_adr_ex = fencei_cond ? fencei_ret_adr :
-                    (pred_ex & cmd_br_ex) ? pc_ex + 30'd1 :
+                    ((pred_ex & cmd_br_ex) | cmd_csr_satp_ex) ? pc_ex + 30'd1 :
                     jump_adr[31:2];
 
 wire br_taken_ex = cmd_br_ex &
@@ -995,7 +1118,7 @@ wire jmp_ok_ex = ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2 & ~fencei_con
 // predicted     : only a mispredicted branch (not taken) redirects
 // jalr is never predicted (always resolved here)
 wire jmp_condition_ex_pre = jmp_ok_ex & (
-                        cmd_jalr_ex |
+                        cmd_jalr_ex | cmd_csr_satp_ex |
                         ~pred_ex & (cmd_jal_ex | br_taken_ex) |
                          pred_ex & cmd_br_ex & ~br_taken_ex );
 
@@ -1023,6 +1146,9 @@ assign btb_upd_pc     = pc_ex;
 assign btb_upd_target = jump_adr[31:2];
 assign btb_flush      = (~stall & cmd_fencei_ex) | fencei_cond;
 
+// sfence.vma (2026-11-22) : flush the whole DTLB (no ASID / address compare)
+assign tlb_flush = ~stall & cmd_sfence_ex & ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2 & ~fencei_wb_purge;
+
 // ecall
 //wire ecall_condition_ex_pre = ~jmp_purge_ma & ((cmd_ecall_ex & csr_rmie) | illegal_ops_ex);
 // EBREAK (2026-07-23): cmd_ebreak_ex folded in here so ebreak drives the
@@ -1036,6 +1162,10 @@ assign ecall_condition_ex = ~stall & ecall_condition_ex_pre;
 // mret
 wire mret_condition_ex_pre = ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2 & ~fencei_wb_purge & cmd_mret_ex;
 assign mret_condition_ex = ~stall & mret_condition_ex_pre;
+// sret (S/U-mode, 2026-11-22)
+wire sret_condition_ex_pre = (SMODE != 0) & ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2 & ~fencei_wb_purge & cmd_sret_ex;
+assign sret_condition_ex = ~stall & sret_condition_ex_pre;
+assign sret_jump = (SMODE != 0) ? sret_condition_ex : cmd_sret_ex;
 // FIX (2026-10-28): do not take an interrupt while the AMO state machine
 // is running (AMO_LOAD..AMO_STWT).  The AMO has already left EX, so an
 // interrupt there set mepc to the wrong PC and the FSM still finished the
@@ -1072,7 +1202,10 @@ wire muldiv_busy = div_stall_start | div_stall_dly;
 `else // SUPPORT_M
 wire muldiv_busy = 1'b0;
 `endif // SUPPORT_M
-wire irq_hold = amo_busy | fencei_wb_purge | muldiv_busy;
+// MMU (2026-11-22): also hold in the page fault trap cycle (the page fault of
+// the older MA instruction wins, the interrupt is taken after it)
+// ITLB miss (2026-11-22) : interrupts are masked in csr_array (iwalk_pend)
+wire irq_hold = amo_busy | fencei_wb_purge | muldiv_busy | pf_exc | amo_pf_pend;
 reg g_int_amo_pend;
 reg frc_amo_pend;
 
@@ -1082,21 +1215,27 @@ always @ ( posedge clk or negedge rst_n) begin
 		frc_amo_pend <= 1'b0;
 	end
 	else begin
-		if (interrupt_condition_ex)
+		if (ext_int_condition_ex)
 			g_int_amo_pend <= 1'b0;
-		else if (~stall & irq_hold & g_interrupt_1shot & csr_rmie)
+		else if (~stall & irq_hold & g_interrupt_1shot & csr_m_ie)
 			g_int_amo_pend <= 1'b1;
 		if (timer_condition_ex)
 			frc_amo_pend <= 1'b0;
-		else if (~stall & irq_hold & frc_cntr_val_leq_1shot & csr_rmie)
+		else if (~stall & irq_hold & frc_cntr_val_leq_1shot & csr_m_ie)
 			frc_amo_pend <= 1'b1;
 	end
 end
 
 // interrupt
-assign interrupt_condition_ex = ~stall & ~irq_hold & (g_interrupt_1shot | g_int_amo_pend) & csr_rmie;
+assign ext_int_condition_ex = ~stall & ~irq_hold & (g_interrupt_1shot | g_int_amo_pend) & csr_m_ie;
+// S-level interrupt (level, enabled / delegated in csr_array).  When it comes
+// together with an M external / timer interrupt, csr_array takes the M one
+// first (mcause priority : external > timer > S-level), the S-level one stays
+// pending (level).  No masking here : timing (stall -> interrupt_condition_ex).
+assign sint_condition_ex = ~stall & ~irq_hold & csr_sint_pend;
+assign interrupt_condition_ex = ~stall & ~irq_hold & (((g_interrupt_1shot | g_int_amo_pend) & csr_m_ie) | csr_sint_pend);
 // timer interrupt
-assign timer_condition_ex = ~stall & ~irq_hold & (frc_cntr_val_leq_1shot | frc_amo_pend) & csr_rmie;
+assign timer_condition_ex = ~stall & ~irq_hold & (frc_cntr_val_leq_1shot | frc_amo_pend) & csr_m_ie;
 
 // purge signal
 // FIX (2026-10-27): illegal-instruction exceptions (g_exception) must purge
@@ -1104,9 +1243,9 @@ assign timer_condition_ex = ~stall & ~irq_hold & (frc_cntr_val_leq_1shot | frc_a
 // instructions kept executing after the trap, and a second illegal op among
 // them (e.g. glibc's lr.w.aq; bnez; sc.w) trapped again and overwrote mepc.
 // Reproduced in rtl_atomic_test/lrw_illegal_tb.v.
-assign jmp_purge_ex = jmp_condition_ex | ecall_condition_ex | mret_condition_ex | interrupt_condition_ex | timer_condition_ex | fencei_cond | (~stall & g_exception);
+assign jmp_purge_ex = jmp_condition_ex | ecall_condition_ex | mret_condition_ex | sret_condition_ex | interrupt_condition_ex | timer_condition_ex | fencei_cond | (~stall & g_exception);
 
-wire no_wbk_cmds = cmd_st_ex | cmd_br_ex | ecall_condition_ex | mret_condition_ex | cmd_fencei_ex;
+wire no_wbk_cmds = cmd_st_ex | cmd_br_ex | ecall_condition_ex | mret_condition_ex | sret_condition_ex | cmd_fencei_ex;
 
 assign wbk_rd_reg_tmp = wbk_rd_reg_ex & ~no_wbk_cmds & ~intexp_purge_ex & ~jmp_purge_ma & ~jmp_purge_ma2 & ~illegal_ops_ex;
 //assign wbk_rd_reg_tmp = wbk_rd_reg_ex & ~jmp_purge_ma & ~illegal_ops_ex;
@@ -1129,7 +1268,7 @@ always @ ( posedge clk or negedge rst_n) begin
 	end
 end
 
-assign jump_between_stall = dc_stall_fin3 & (jmp_condition_ex_pre | ecall_condition_ex_pre | mret_condition_ex_pre | fencei_cond);
+assign jump_between_stall = dc_stall_fin3 & (jmp_condition_ex_pre | ecall_condition_ex_pre | mret_condition_ex_pre | sret_condition_ex_pre | fencei_cond);
 
 
 // FF to MA
@@ -1195,6 +1334,7 @@ always @ ( posedge clk or negedge rst_n) begin
 		ldst_code_ma <= 3'd0;
 		pc_ma <= 30'd0;
         cmd_ld_ma <= 1'b0;
+        cmd_amold_ma <= 1'b0;
 `ifdef SUPPORT_A
         cmd_st_ma_pre <= 1'b0;
 `else // SUPPORT_A
@@ -1227,6 +1367,9 @@ always @ ( posedge clk or negedge rst_n) begin
 		ldst_code_ma <= ldst_code_ex;
 		pc_ma <= pc_ex;
 	    cmd_ld_ma <= cmd_ld_ex_post & ~wb_mask_with_exception_interrupt;
+`ifdef SUPPORT_A
+	    cmd_amold_ma <= amo_ld_cmd & ~wb_mask_with_exception_interrupt;
+`endif // SUPPORT_A
 `ifdef SUPPORT_A
         cmd_st_ma_pre <= cmd_st_ex_post & ~wb_mask_with_exception_interrupt;
 `else // SUPPORT_A

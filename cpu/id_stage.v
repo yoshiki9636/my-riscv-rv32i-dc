@@ -14,9 +14,14 @@
 `define SUPPORT_M
 `define SUPPORT_A
 
-module id_stage(
+module id_stage
+	#(parameter SMODE = 0)   // 1 : S-mode / U-mode privilege checks (2026-11-22)
+	(
 	input clk,
 	input rst_n,
+	input [1:0] csr_priv,    // current privilege level (S/U-mode, 2026-11-22)
+	input csr_mcounteren_tm, // time CSR access (2026-11-22)
+	input csr_scounteren_tm,
 	// from IF stage
 	input [31:0] inst_id,
 	input [31:2] pc_id,
@@ -61,9 +66,11 @@ module id_stage(
     output reg cmd_sret_ex,
     output reg cmd_mret_ex,
     output reg cmd_wfi_ex,
+    output reg cmd_csr_satp_ex,   // CSR instruction on satp / sfence.vma : refetch pc+4 (SMODE, 2026-11-22)
 	output reg [4:0] rd_adr_ex,
 	output reg wbk_rd_reg_ex,
     output reg illegal_ops_ex,
+    output reg ipf_ex,          // instruction page fault (with illegal_ops_ex, 2026-11-22)
     output reg [31:0] inst_ex,
 `ifdef SUPPORT_M
 	output reg cmd_mul_ex,
@@ -514,7 +521,46 @@ wire cmd_all_except_nop =
 `endif // SUPPORT_M
 `endif // SUPPORT_A
 
-wire illegal_ops_id = ~(cmd_nop | cmd_all_except_nop) & ~jmp_purge_ma & ~jmp_purge_ex & ~stall;
+// S/U-mode (2026-11-22) : privilege checks (illegal instruction)
+//   CSR : priv < csr[9:8], or a write to a read-only CSR (csr[11:10] == 2'b11)
+//   mret below M, sret / sfence.vma in U
+//   (priv only changes on a trap / xRET, which purge the instruction in ID)
+wire [11:0] csr_adr_id = inst_id[31:20];
+wire csr_write_id = (inst_id[13:12] == 2'b01) | (inst_rs1 != 5'd0); // csrrw(i) / csrrs(c)(i) with rs1/uimm != 0
+// time / timeh (0xC01 / 0xC81) : S needs mcounteren.TM, U needs mcounteren.TM & scounteren.TM
+wire csr_time_id = (csr_adr_id == 12'hC01) | (csr_adr_id == 12'hC81);
+wire csr_time_ng = csr_time_id & ((csr_priv == 2'b01) ? ~csr_mcounteren_tm :
+                                  (csr_priv == 2'b00) ? ~(csr_mcounteren_tm & csr_scounteren_tm) : 1'b0);
+// implemented CSRs (2026-11-22) : with S/U-mode an access to any other CSR is
+// an illegal instruction (OpenSBI / Linux detect features by trapping CSR
+// accesses).  mvendorid / marchid / mimpid / mhartid / mconfigptr read 0.
+//   keep this list in sync with csr_array.v
+function csr_impl;
+input [11:0] a;
+begin
+	case (a)
+		12'h300, 12'h301, 12'h302, 12'h303, 12'h304, 12'h305, 12'h306, 12'h310,   // mstatus misa medeleg mideleg mie mtvec mcounteren mstatush
+		12'h340, 12'h341, 12'h342, 12'h343, 12'h344,                              // mscratch mepc mcause mtval mip
+		12'h100, 12'h104, 12'h105, 12'h106,                                       // sstatus sie stvec scounteren
+		12'h140, 12'h141, 12'h142, 12'h143, 12'h144, 12'h180,                     // sscratch sepc scause stval sip satp
+		12'hC01, 12'hC81,                                                         // time timeh
+		12'hF11, 12'hF12, 12'hF13, 12'hF14, 12'hF15:                              // mvendorid marchid mimpid mhartid mconfigptr
+			csr_impl = 1'b1;
+		default:
+			csr_impl = 1'b0;
+	endcase
+end
+endfunction
+wire csr_priv_ng = (csr_priv < csr_adr_id[9:8]) | ((csr_adr_id[11:10] == 2'b11) & csr_write_id) | csr_time_ng |
+                   ~csr_impl(csr_adr_id);
+wire priv_illegal_id = (SMODE != 0) &
+                       ((cmd_csr_id & csr_priv_ng) |
+                        (cmd_mret_id & (csr_priv != 2'b11)) |
+                        ((cmd_sret_id | cmd_sfence_id) & (csr_priv == 2'b00)));
+wire illegal_ops_id = (~(cmd_nop | cmd_all_except_nop) | priv_illegal_id) & ~jmp_purge_ma & ~jmp_purge_ex & ~stall;
+// ITLB (2026-11-22) : instruction page fault marker from if_stage (a reserved
+// encoding : it is not decoded as any instruction, so illegal_ops_id is set)
+wire cmd_ipf_id = (inst_id == 32'h0BAD_007F);
 
 // destination register number
 wire [4:0] rd_adr_id = inst_rd;
@@ -717,7 +763,9 @@ always @ (posedge clk or negedge rst_n) begin
         cmd_sret_ex <= 1'b0;
         cmd_mret_ex <= 1'b0;
         cmd_wfi_ex <= 1'b0;
+        cmd_csr_satp_ex <= 1'b0;
 		illegal_ops_ex <= 1'b0;
+		ipf_ex <= 1'b0;
 		rd_adr_ex <= 5'd0;
 		wbk_rd_reg_ex <= 1'b0;
 		pc_ex_pre <= 30'd0;
@@ -787,7 +835,9 @@ always @ (posedge clk or negedge rst_n) begin
         cmd_sret_ex <= 1'b0;
         cmd_mret_ex <= 1'b0;
         cmd_wfi_ex <= 1'b0;
+        cmd_csr_satp_ex <= 1'b0;
 		illegal_ops_ex <= 1'b0;
+		ipf_ex <= 1'b0;
 		rd_adr_ex <= 5'd0;
 		wbk_rd_reg_ex <= 1'b0;
 		pc_ex_pre <= 30'd0;
@@ -860,7 +910,13 @@ always @ (posedge clk or negedge rst_n) begin
         cmd_sret_ex <= cmd_sret_id & ~stall_ld;
         cmd_mret_ex <= cmd_mret_id & ~stall_ld;
         cmd_wfi_ex <= cmd_wfi_id & ~stall_ld;
+        // satp write / sfence.vma : the instructions after them are fetched
+        // again with the new translation (sfence.vma flushes the micro-ITLB :
+        // a fetch slot already in ID / an I$ refill would otherwise miss the
+        // micro-ITLB again after its refill, which if_stage can not replay)
+        cmd_csr_satp_ex <= (SMODE != 0) & ((cmd_csr_id & (csr_adr_id == 12'h180)) | cmd_sfence_id) & ~stall_ld;
 		illegal_ops_ex <= illegal_ops_id & ~stall_ld;
+		ipf_ex <= illegal_ops_id & cmd_ipf_id & ~stall_ld;
 		rd_adr_ex <= rd_adr_id;
 		wbk_rd_reg_ex <= wbk_rd_reg_id;
 		pc_ex_pre <= pc_id;
