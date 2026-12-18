@@ -374,8 +374,9 @@ end
 wire ptw_pseudo = st_ptck_m;
 wire cmd_ldst_ma = ptw_act ? ptw_pseudo :
                    (cmd_ldst_raw & ~pa_is_io & mmu_ok & ~st_rprd_m & ~st_pfx_m);
-wire [27:DWIDTH+2] cmp_tag = ptw_act ? ptw_pa_r[27:DWIDTH+2] :
-                             trans_on ? tlb_pa[27:DWIDTH+2] : rd_data_ma[27:DWIDTH+2];
+// (2026-11-25) pa_ma instead of tlb_pa : with DWIDTH < 10 the tag includes
+//   page offset bits (PA[11:DWIDTH+2] = VA), tlb_pa is only [31:12]
+wire [27:DWIDTH+2] cmp_tag = ptw_act ? ptw_pa_r[27:DWIDTH+2] : pa_ma[27:DWIDTH+2];
 
 // timing (2026-11-22) : the valid bits of the MA access are always read with
 // dc_index_adr_dly (not with the flush counter).  During a flush every valid

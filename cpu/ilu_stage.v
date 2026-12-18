@@ -300,7 +300,17 @@ assign i_walk_req = st_iwlk & ~iw_kill;
 assign i_walk_va = va_id;
 
 // ---- tag compare ----
-wire [27:IWIDTH+2] cmp_tag = itrans_on ? iu_ppn[27:IWIDTH+2] : ic_tag_adr_id;
+// (2026-11-25) IWIDTH < 10 : the tag includes page offset bits
+//   (PA[11:IWIDTH+2] = VA), iu_ppn is only [31:12]
+wire [27:IWIDTH+2] cmp_tag;
+generate
+if (IWIDTH < 10) begin : cmp_tag_small
+	assign cmp_tag = itrans_on ? { iu_ppn[27:12], ic_tag_adr_id[11:IWIDTH+2] } : ic_tag_adr_id;
+end
+else begin : cmp_tag_normal
+	assign cmp_tag = itrans_on ? iu_ppn[27:IWIDTH+2] : ic_tag_adr_id;
+end
+endgenerate
 
 // dirty / valid bits
 reg [IWAYS*NSET-1:0] ic_ent_valid;
