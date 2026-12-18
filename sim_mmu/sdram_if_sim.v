@@ -9,7 +9,8 @@
  *
  * Same module name / ports / parameters as ../sdram_if.v.  Compile this file
  * INSTEAD of ../sdram_if.v : the req / wdq / rdq protocol is the same, the
- * SDRAM chips are replaced by a 1MB line array (mem[], 128bit / line).
+ * SDRAM chips are replaced by a line array (mem[], 128bit / line) of
+ *   2^TB_LINEBITS lines (default 16 : 1MB, 22 : 64MB = the Tang SDRAM module).
  *   - one request at a time (like the real sdram_if), random latency
  *   - write : wdq_mask_rdata[143:128] bit = 1 -> the byte is NOT written
  *   - the testbench loads the program with mem[] directly
@@ -63,8 +64,11 @@ assign sdram_dqm = 2'b11;
 assign sdram_dq_o = 16'd0;
 assign sdram_dq_en = 1'b0;
 
-// 1MB : line index = address[19:4]
-reg [127:0] mem [0:65535];
+// 2^TB_LINEBITS lines : line index = address[TB_LINEBITS+3:4]
+`ifndef TB_LINEBITS
+`define TB_LINEBITS 16
+`endif
+reg [127:0] mem [0:(1<<`TB_LINEBITS)-1];
 
 // init done after a few cycles
 reg [3:0] init_cnt;
@@ -79,7 +83,7 @@ assign init_done = (init_cnt == 4'hf);
 reg busy;
 reg [5:0] wait_cnt;
 reg rd_op;
-reg [15:0] l_idx;
+reg [`TB_LINEBITS-1:0] l_idx;
 reg [127:0] l_wdata;
 reg [15:0] l_wmask;
 reg rdq_wen_r;
@@ -99,7 +103,7 @@ always @ (posedge mclk or negedge mrst_n) begin
 		busy <= 1'b0;
 		wait_cnt <= 6'd0;
 		rd_op <= 1'b0;
-		l_idx <= 16'd0;
+		l_idx <= 0;
 		l_wdata <= 128'd0;
 		l_wmask <= 16'd0;
 		rdq_wen_r <= 1'b0;
@@ -110,7 +114,7 @@ always @ (posedge mclk or negedge mrst_n) begin
 		if (start_read | start_write) begin
 			busy <= 1'b1;
 			rd_op <= start_read;
-			l_idx <= req_qraddr[19:4];
+			l_idx <= req_qraddr[`TB_LINEBITS+3:4];
 			l_wdata <= wdq_mask_rdata[127:0];
 			l_wmask <= wdq_mask_rdata[143:128];
 			wait_cnt <= 6'd4 + ($random & 6'h7);
