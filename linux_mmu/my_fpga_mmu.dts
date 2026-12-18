@@ -23,7 +23,7 @@
 
 	memory@0 {
 		device_type = "memory";
-		reg = <0x00000000 0x08000000>;	/* 128MB */
+		reg = <0x00000000 0x04000000>;	/* 64MB */
 	};
 
 	reserved-memory {

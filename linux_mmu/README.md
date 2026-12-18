@@ -5,7 +5,7 @@ nommu Linux（M-mode）とは別に、S-mode で動く MMU 付き Linux を作�
 | ファイル | 内容 |
 |---|---|
 | `myuart.c` | UART ドライバ（MMU 版）。レジスタは ioremap 経由、早期コンソールは `earlycon=myuart,mmio32,0xc000fc00`、RX 割り込みは SEIP（riscv-intc の hwirq 9） |
-| `my_fpga_mmu.dts` | DTS。メモリ 128MB、0〜2MB は OpenSBI 用（reserved-memory、no-map）、clint なし（タイマは SBI と time CSR） |
+| `my_fpga_mmu.dts` | DTS。メモリ 64MB、0〜2MB は OpenSBI 用（reserved-memory、no-map）、clint なし（タイマは SBI と time CSR） |
 | `mmu.config` | nommu の .config に重ねる設定（M-mode を外し、MMU / SBI / RISCV_TIMER / BINFMT_ELF） |
 | `build.sh` | カーネル + DTB + OpenSBI fw_payload をまとめてビルド |
 | `mkinitramfs.sh` | MMU 用の initramfs（`~/linux/initramfs-mmu.cpio`）を gen_init_cpio で作る（root 不要） |
